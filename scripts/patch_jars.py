@@ -857,11 +857,34 @@ def patch_broadcast_process_queue_hma(smali_path):
         ".method public enqueueOrReplaceBroadcast(Lcom/android/server/am/BroadcastRecord;ILcom/android/server/am/BroadcastProcessQueue$BroadcastConsumer;)Lcom/android/server/am/BroadcastRecord;",
         hook,
     )
-    text = _patch_method(
-        text,
-        ".method public enqueueOutgoingBroadcast(Lcom/android/server/am/BroadcastRecord;)V",
-        hook,
-    )
+    # Some ROMs renamed enqueueOutgoingBroadcast(BroadcastRecord) to the plural
+    # form taking a BroadcastRecordConsumer. Hook each record before it is
+    # handed to the consumer instead of hooking the method entry.
+    old_sig = ".method public enqueueOutgoingBroadcast(Lcom/android/server/am/BroadcastRecord;)V"
+    new_sig = (".method public enqueueOutgoingBroadcasts("
+               "Lcom/android/server/am/BroadcastProcessQueue$BroadcastRecordConsumer;)V")
+    if old_sig in text:
+        text = _patch_method(text, old_sig, hook)
+    elif new_sig in text:
+        def hook_outgoing(block):
+            m = re.search(
+                r"    invoke-interface \{(?:p1|v\d+), (v\d+)\}, "
+                r"Lcom/android/server/am/BroadcastProcessQueue\$BroadcastRecordConsumer;->accept"
+                r"\(Lcom/android/server/am/BroadcastRecord;\)V",
+                block,
+            )
+            if not m:
+                raise RuntimeError("Could not locate BroadcastRecordConsumer.accept anchor")
+            inject = (
+                f"\n    invoke-static {{{m.group(1)}}}, "
+                "Lcom/android/server/pif/HmaSystemService;->sanitizeBroadcast"
+                "(Ljava/lang/Object;)V\n\n"
+            )
+            return block[:m.start()] + inject + block[m.start():]
+
+        text = _patch_method(text, new_sig, hook_outgoing)
+    else:
+        print(f"  [warn] no enqueueOutgoingBroadcast(s) method in {smali_path}")
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"  [patched] {smali_path}")
