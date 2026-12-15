@@ -41,7 +41,14 @@ def run(cp, main, args):
     return r.stdout
 
 
+def method_ids(data):
+    if len(data) < 112 or data[:4] != b"dex\n":
+        return 0
+    return struct.unpack_from("<I", data, 0x58)[0]
+
+
 def descriptors(data):
+    """Set of class descriptors defined in a DEX."""
     if len(data) < 112 or data[:4] != b"dex\n":
         return set()
     string_size, string_off = struct.unpack_from("<II", data, 56)
@@ -81,26 +88,32 @@ def dex_names(names):
     )
 
 
-def fresh_name(names):
-    i = len(names) + 1
-    while f"classes{i}.dex" in names:
+def next_dex_name(existing):
+    """First free classesN.dex name, starting after the current count."""
+    i = len(existing) + 1
+    while f"classes{i}.dex" in existing:
         i += 1
-    return f"classes{i}.dex"
+    return f"classes{i}.dex", i
 
 
 def relocate(jar_in, jar_out, cp, api):
     with zipfile.ZipFile(jar_in) as z:
-        all_names = z.namelist()
-        dexes = dex_names(all_names)
+        infos = z.infolist()
+        original_names = [i.filename for i in infos]
+        dexes = dex_names(original_names)
         blobs = {n: z.read(n) for n in dexes}
-        others = {n: z.read(n) for n in all_names if n not in blobs}
+        others = {i.filename: (i, z.read(i.filename))
+                  for i in infos if i.filename not in blobs}
 
-    replacements = {}
-    additions = {}
+    replacements = {}   # original dex name -> rebuilt dex path
+    additions = {}      # new dex name -> new dex path
+    used_names = list(dexes)
+
     with tempfile.TemporaryDirectory(prefix="dex_headroom_") as tmp:
-        for name in dexes:
+        # Iterate a snapshot: dexes grows below, but the new dexes have no blob.
+        for name in dexes[:]:
             data = blobs[name]
-            count = struct.unpack_from("<I", data, 0x58)[0]
+            count = method_ids(data)
             if count < LIMIT:
                 continue
             hits = [t for t in TARGETS if t in descriptors(data)]
@@ -116,24 +129,32 @@ def relocate(jar_in, jar_out, cp, api):
 
             run(cp, BAKSMALI, ["d", "-l", "-a", api, "-o", src_dir, src_dex])
             os.makedirs(dst_dir, exist_ok=True)
+
             for desc in hits:
                 rel = desc[1:-1].replace("/", os.sep) + ".smali"
-                a, b = os.path.join(src_dir, rel), os.path.join(dst_dir, rel)
-                if os.path.isfile(a):
-                    os.makedirs(os.path.dirname(b), exist_ok=True)
-                    os.replace(a, b)
-                else:
-                    print(f"[warn] {rel} not found in {name}")
+                a = os.path.join(src_dir, rel)
+                b = os.path.join(dst_dir, rel)
+                if not os.path.isfile(a):
+                    raise RuntimeError(f"target smali missing: {rel} in {name}")
+                os.makedirs(os.path.dirname(b), exist_ok=True)
+                os.replace(a, b)
+                print(f"[split]   moved {rel}")
 
             out_old = os.path.join(tmp, "rebuilt_" + name)
             out_new = os.path.join(tmp, "targets_" + name)
             run(cp, SMALI, ["a", "-a", api, "-o", out_old, src_dir])
             run(cp, SMALI, ["a", "-a", api, "-o", out_new, dst_dir])
-            replacements[name] = out_old
 
-            newdex = fresh_name(dexes + list(additions))
+            old_count = method_ids(open(out_old, "rb").read())
+            new_count = method_ids(open(out_new, "rb").read())
+            print(f"[split]   {name}: {count} -> {old_count}, new dex: {new_count}")
+            if old_count >= LIMIT:
+                raise RuntimeError(f"{name} still saturated ({old_count}); cannot patch safely")
+
+            replacements[name] = out_old
+            newdex, _ = next_dex_name(used_names)
+            used_names.append(newdex)
             additions[newdex] = out_new
-            dexes.append(newdex)
             print(f"[split] targets -> {newdex}")
 
         if not replacements:
@@ -147,15 +168,21 @@ def relocate(jar_in, jar_out, cp, api):
                 zi = zipfile.ZipInfo(name, date_time=(2009, 1, 1, 0, 0, 0))
                 zi.compress_type = zipfile.ZIP_STORED
                 zout.writestr(zi, open(path, "rb").read())
-            for name, blob in others.items():
+            for name, (info, blob) in others.items():
                 zi = zipfile.ZipInfo(name, date_time=(2009, 1, 1, 0, 0, 0))
-                zi.compress_type = zipfile.ZIP_STORED
+                zi.compress_type = info.compress_type
                 zout.writestr(zi, blob)
             for name, path in replacements.items():
                 zi = zipfile.ZipInfo(name, date_time=(2009, 1, 1, 0, 0, 0))
                 zi.compress_type = zipfile.ZIP_STORED
                 zout.writestr(zi, open(path, "rb").read())
+
     print(f"[ok] wrote {jar_out} ({os.path.getsize(jar_out)} bytes)")
+    with zipfile.ZipFile(jar_out) as check:
+        bad = check.testzip()
+        if bad is not None:
+            raise RuntimeError(f"corrupt output entry: {bad}")
+    print("[ok] output jar verified")
 
 
 def main():
