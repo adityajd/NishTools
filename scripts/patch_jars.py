@@ -178,7 +178,7 @@ def patch_keystore2(smali_path):
     call_m = re.search(
         r"    invoke-virtual \{p0, (v\d+)\}, Landroid/security/KeyStore2;->handleRemoteExceptionWithRetry"
         r"\(Landroid/security/KeyStore2\$CheckedRemoteRequest;\)Ljava/lang/Object;\s+"
-        r"move-result-object (v\d+)\s+"
+        r"move-result-object ([vp]\d+)\s+"
         r"check-cast \2, Landroid/system/keystore2/KeyEntryResponse;\s+"
         r"return-object \2",
         block,
@@ -264,7 +264,7 @@ def patch_keystore2(smali_path):
         g_block = text[g_idx:g_end]
         g_call = re.search(
             r"(invoke-interface \{p1, p0\}, Landroid/system/keystore2/IKeystoreService;->getSecurityLevel"
-            r"\(I\)Landroid/system/keystore2/IKeystoreSecurityLevel;\s+move-result-object (v\d+))",
+            r"\(I\)Landroid/system/keystore2/IKeystoreSecurityLevel;\s+move-result-object ([vp]\d+))",
             g_block,
         )
         if g_call:
