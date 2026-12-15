@@ -27,7 +27,7 @@ TARGETS = (
 
 BAKSMALI = "com.android.tools.smali.baksmali.Main"
 SMALI = "com.android.tools.smali.smali.Main"
-LIMIT = 65000  # headroom for the hook references patch_jars.py adds
+LIMIT = 65500  # DEX hard limit is 65536; keep ~36 slots for hook refs
 
 
 def run(cp, main, args):
