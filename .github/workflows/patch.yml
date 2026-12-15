@@ -132,6 +132,24 @@ jobs:
               print(f"[ok] verified input {name}: {p.stat().st_size} bytes")
           PY
 
+      - name: Relocate target classes out of full DEX
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys, pathlib
+          sys.path.insert(0, 'scripts')
+          import package_release
+          cp = package_release.fetch_smali_tools(
+              pathlib.Path('scripts/smali_deps.json'), pathlib.Path('.tools_cache'))
+          pathlib.Path('.smali_cp').write_text(cp)
+          PY
+          python3 scripts/fix_dex_headroom.py \
+            --jar-in work_in/framework.jar \
+            --jar-out work_in/framework_fixed.jar \
+            --smali-cp "$(cat .smali_cp)" \
+            --api "${{ inputs.api_level || '36' }}"
+          mv work_in/framework_fixed.jar work_in/framework.jar
+
       - name: Patch JARs and package release ZIP with compiled binaries
         id: build
         run: |
