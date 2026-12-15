@@ -172,6 +172,12 @@ def relocate(jar_in, jar_out, cp, api):
                 zi = zipfile.ZipInfo(name, date_time=(2009, 1, 1, 0, 0, 0))
                 zi.compress_type = info.compress_type
                 zout.writestr(zi, blob)
+            for name, blob in blobs.items():
+                if name in replacements:
+                    continue
+                zi = zipfile.ZipInfo(name, date_time=(2009, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_STORED
+                zout.writestr(zi, blob)
             for name, path in replacements.items():
                 zi = zipfile.ZipInfo(name, date_time=(2009, 1, 1, 0, 0, 0))
                 zi.compress_type = zipfile.ZIP_STORED
