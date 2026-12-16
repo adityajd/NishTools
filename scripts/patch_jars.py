@@ -105,41 +105,30 @@ def patch_instrumentation(smali_path):
         print(f"  [skip] already patched: {smali_path}")
         return
 
-    # 1. static newApplication(Class, Context)
-    pat1 = re.compile(
-        r"(\.method public static (?:whitelist )?newApplication\(Ljava/lang/Class;Landroid/content/Context;\)Landroid/app/Application;.*?\.locals \d+[^\n]*\n(?:[ \t]*\.(?:param|annotation|end annotation|line|local|prologue)[^\n]*\n)*)",
-        re.DOTALL,
-    )
-    m1 = pat1.search(text)
-    if not m1:
-        raise RuntimeError("Could not locate static Instrumentation.newApplication(Class, Context)")
-    # Find the exact insert point right before "invoke-virtual {p0}, Ljava/lang/Class;->newInstance()"
-    method1_start = m1.start()
-    method1_end = text.find(".end method", method1_start)
-    block1 = text[method1_start:method1_end]
-    target1 = "    invoke-virtual {p0}, Ljava/lang/Class;->newInstance()Ljava/lang/Object;"
-    if target1 not in block1:
-        raise RuntimeError("Unexpected body in static Instrumentation.newApplication")
-    hook1 = "    invoke-static {p1}, Lcom/android/internal/pif/PropImitationHooks;->setProps(Landroid/content/Context;)V\n\n"
-    block1 = block1.replace(target1, hook1 + target1, 1)
-    text = text[:method1_start] + block1 + text[method1_end:]
-
-    # 2. virtual newApplication(ClassLoader, String, Context)
-    m2 = re.search(
-        r"\.method public (?:whitelist )?newApplication\(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;\)Landroid/app/Application;",
-        text,
-    )
-    if not m2:
-        raise RuntimeError("Could not locate Instrumentation.newApplication(ClassLoader, String, Context)")
-    idx2 = m2.start()
-    method2_end = text.find(".end method", idx2)
-    block2 = text[idx2:method2_end]
-    target2 = "    invoke-virtual {p3}, Landroid/content/Context;->getPackageName()Ljava/lang/String;"
-    if target2 not in block2:
-        raise RuntimeError("Unexpected body in Instrumentation.newApplication(ClassLoader, ...)")
-    hook2 = "    invoke-static {p3}, Lcom/android/internal/pif/PropImitationHooks;->setProps(Landroid/content/Context;)V\n\n"
-    block2 = block2.replace(target2, hook2 + target2, 1)
-    text = text[:idx2] + block2 + text[method2_end:]
+    # Hook right before the return, after any ROM spoofing utilities, so that
+    # our values are the last ones written.
+    for proto, ctx in (
+        ("Ljava/lang/Class;Landroid/content/Context;", "p1"),
+        ("Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;", "p3"),
+    ):
+        m = re.search(
+            r"^\.method [^\n]*?newApplication\(" + re.escape(proto) + r"\)Landroid/app/Application;",
+            text,
+            re.MULTILINE,
+        )
+        if not m:
+            raise RuntimeError(f"Could not locate Instrumentation.newApplication({proto})")
+        end = text.find(".end method", m.start())
+        block, count = re.subn(
+            r"^([ \t]*return-object [vp]\d+)",
+            lambda r: f"    invoke-static {{{ctx}}}, Lcom/android/internal/pif/PropImitationHooks;"
+                      f"->setProps(Landroid/content/Context;)V\n\n{r.group(1)}",
+            text[m.start():end],
+            flags=re.MULTILINE,
+        )
+        if not count:
+            raise RuntimeError("No return-object in Instrumentation.newApplication")
+        text = text[: m.start()] + block + text[end:]
 
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
