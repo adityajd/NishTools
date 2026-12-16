@@ -595,6 +595,21 @@ def patch_computer_engine_hma(smali_path):
     src = "Lcom/android/server/pm/InstallSource;"
     this = "Lcom/android/server/pm/ComputerEngine;"
 
+    # The opcode must match the real method access in this ROM. Some ROMs make
+    # getIsolatedOwner() private; a virtual invoke on a private method fails
+    # DEX verification and takes down system_server on first boot.
+    with open(smali_path, "r", encoding="utf-8") as _f:
+        _ce = _f.read()
+
+    def _op(name, proto):
+        m = re.search(r"^\.method[^\n]*\b" + re.escape(name) + re.escape(proto),
+                      _ce, re.MULTILINE)
+        return "invoke-direct" if (m and " private " in m.group(0)) else "invoke-virtual"
+
+    isolated_op = _op("getIsolatedOwner", "(I)I")
+    same_app_op = _op("isCallerSameApp", "(Ljava/lang/String;I)Z")
+    print(f"  [info] getIsolatedOwner -> {isolated_op}, isCallerSameApp -> {same_app_op}")
+
     should_filter = f"""
     {{orig}}
     move-result v0
@@ -605,13 +620,13 @@ def patch_computer_engine_hma(smali_path):
     invoke-static {{v1}}, Landroid/os/Process;->isIsolated(I)Z
     move-result v0
     if-eqz v0, :pif_uid
-    invoke-virtual {{p0, v1}}, {this}->getIsolatedOwner(I)I
+    {isolated_op} {{p0, v1}}, {this}->getIsolatedOwner(I)I
     move-result v1
 
     :pif_uid
     invoke-interface {{p1}}, Lcom/android/server/pm/pkg/PackageState;->getPackageName()Ljava/lang/String;
     move-result-object v2
-    invoke-virtual {{p0, v2, v1}}, {this}->isCallerSameApp(Ljava/lang/String;I)Z
+    {same_app_op} {{p0, v2, v1}}, {this}->isCallerSameApp(Ljava/lang/String;I)Z
     move-result v0
     if-eqz v0, :pif_check
     const/4 v0, 0x0
