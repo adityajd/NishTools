@@ -34,7 +34,7 @@ def run_tool(cp, main_class, args):
             print(res.stdout)
         if res.stderr:
             print(res.stderr)
-        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}")
+        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}\n{combined[-2000:]}")
     if res.stderr:
         print(res.stderr.strip())
     return res.stdout
@@ -261,19 +261,23 @@ def patch_keystore2(smali_path):
     if gm:
         g_idx = gm.start()
         g_end = text.find(".end method", g_idx)
-        g_block = text[g_idx:g_end]
+        g_block = _bump_locals(text[g_idx:g_end], 2)
         g_call = re.search(
             r"(invoke-interface \{p1, p0\}, Landroid/system/keystore2/IKeystoreService;->getSecurityLevel"
-            r"\(I\)Landroid/system/keystore2/IKeystoreSecurityLevel;\s+move-result-object ([vp]\d+))",
+            r"\(I\)Landroid/system/keystore2/IKeystoreSecurityLevel;\s+)move-result-object p0"
+            r"(.*?invoke-direct \{v0, )p0\}",
             g_block,
+            re.DOTALL,
         )
         if g_call:
-            b_reg = g_call.group(2)
-            g_hook = (
-                f"\n\n    invoke-static {{p0, {b_reg}}}, Lcom/android/internal/pif/KeyboxImitationHooks;->onGetSecurityLevel"
-                f"(ILandroid/system/keystore2/IKeystoreSecurityLevel;)V"
+            # keep p0 as the int security level; hold the binder object in v1
+            new = (
+                g_call.group(1) + "move-result-object v1\n\n"
+                "    invoke-static {p0, v1}, Lcom/android/internal/pif/KeyboxImitationHooks;->onGetSecurityLevel"
+                "(ILandroid/system/keystore2/IKeystoreSecurityLevel;)V"
+                + g_call.group(2) + "v1}"
             )
-            g_block = g_block[:g_call.end()] + g_hook + g_block[g_call.end():]
+            g_block = g_block[:g_call.start()] + new + g_block[g_call.end():]
             text = text[:g_idx] + g_block + text[g_end:]
             print("  [patched] KeyStore2.lambda$getSecurityLevel (onGetSecurityLevel)")
         else:
@@ -521,210 +525,200 @@ def _patch_method(text, method_sig, patch_fn):
     return text[:idx] + patched_block + text[end:]
 
 
-def patch_computer_engine_hma(smali_path):
+def _wrap_method(text, name, params, ret, nlocals, body):
+    """Rename `name` to `name$pifOrig` and add a method with the old name that
+    runs `body`. `{orig}` in body invokes the original with the same arguments.
+    Independent of access flags and of the ROM's register allocation."""
+    proto = f"({''.join(params)}){ret}"
+    m = re.search(r"^\.method ([^\n]*?)" + re.escape(name + proto) + r"[ \t]*$", text, re.MULTILINE)
+    if not m:
+        raise RuntimeError(f"Could not locate {name}{proto}")
+    flags = m.group(1)
+    cls = re.search(r"^\.class [^\n]*?(L[^\s;]+;)", text, re.MULTILINE).group(1)
+    last = sum(2 if p in ("J", "D") else 1 for p in params)  # p0 is `this`
+    kind = "direct" if "private" in flags.split() else "virtual"
+    orig = f"invoke-{kind}/range {{p0 .. p{last}}}, {cls}->{name}$pifOrig{proto}"
+    renamed = f".method {flags}{name}$pifOrig{proto}"
+    wrapper = (
+        f".method {flags.replace('declared-synchronized ', '')}{name}{proto}\n"
+        f"    .locals {nlocals}\n\n"
+        + body.replace("{orig}", orig).strip("\n")
+        + "\n.end method\n\n"
+    )
+    return text[: m.start()] + wrapper + renamed + text[m.end():]
+
+
+def _wrap_file(smali_path, specs):
     with open(smali_path, "r", encoding="utf-8") as f:
         text = f.read()
-
-    if "Lcom/android/server/pif/HmaSystemService;->" in text:
+    if "$pifOrig(" in text:
         print(f"  [skip] already patched: {smali_path}")
         return
-
-    def hook_should_filter(block):
-        pattern = re.compile(
-            r"invoke-virtual \{p0, v4, v3\}, Lcom/android/server/pm/ComputerEngine;->isCallerSameApp\(Ljava/lang/String;I\)Z\s+"
-            r"move-result v4\s+"
-            r"if-eqz v4, (:cond_[A-Za-z0-9_]+)\s+(?:\.line \d+\s+)?return v2\s+(?:\.line \d+\s+)?\1\b"
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate isCallerSameApp anchor in shouldFilterApplication")
-        hook = (
-            "\n\n    invoke-interface {p1}, Lcom/android/server/pm/pkg/PackageStateInternal;->getPackageName()Ljava/lang/String;\n\n"
-            "    move-result-object v4\n\n"
-            "    invoke-static {p0, v3, v4}, Lcom/android/server/pif/HmaSystemService;->shouldHidePackage"
-            "(Ljava/lang/Object;ILjava/lang/String;)Z\n\n"
-            "    move-result v4\n\n"
-            "    if-eqz v4, :cond_pif_hma_allow\n\n"
-            "    return v1\n\n"
-            "    :cond_pif_hma_allow\n"
-        )
-        return block[:m.end()] + hook + block[m.end():]
-
-    def hook_check_uid_perm(block):
-        insert_pos = find_first_instruction_pos(block)
-        hook = (
-            "    invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n"
-            "    move-result v0\n\n"
-            "    invoke-static {p0, v0, p2}, Lcom/android/server/pif/HmaSystemService;->shouldHideUid"
-            "(Ljava/lang/Object;II)Z\n\n"
-            "    move-result v0\n\n"
-            "    if-eqz v0, :cond_pif_uid_perm_ok\n\n"
-            "    const/4 v0, -0x1\n\n"
-            "    return v0\n\n"
-            "    :cond_pif_uid_perm_ok\n"
-        )
-        return block[:insert_pos] + hook + block[insert_pos:]
-
-    def hook_perms(block):
-        pattern = re.compile(
-            r"invoke-interface \{v0, v1, p1\}, Lcom/android/server/pm/IPackageManagerServiceExt;->shouldFilterPackageHoldingPermissions"
-            r"\(Ljava/lang/String;\[Ljava/lang/String;\)Z\s+"
-            r"move-result v0\s+"
-            r"if-eqz v0, (:cond_[A-Za-z0-9_]+)\s+(?:\.line \d+\s+)?(goto(?:/16|/32)? :[A-Za-z0-9_]+)\s+(?:\.line \d+\s+)?\1\b"
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate shouldFilterPackageHoldingPermissions anchor in getPackagesHoldingPermissions")
-        loop_goto = m.group(2)
-        hook = (
-            "\n\n    invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n"
-            "    move-result v0\n\n"
-            "    invoke-static {p0, v0, v1}, Lcom/android/server/pif/HmaSystemService;->shouldHidePackage"
-            "(Ljava/lang/Object;ILjava/lang/String;)Z\n\n"
-            "    move-result v0\n\n"
-            "    if-eqz v0, :cond_pif_hma_perm_ok\n\n"
-            f"    {loop_goto}\n\n"
-            "    :cond_pif_hma_perm_ok\n"
-        )
-        return block[:m.end()] + hook + block[m.end():]
-
-    def hook_install_source(block):
-        pattern = re.compile(
-            r"(invoke-interface \{v0\}, Lcom/android/server/pm/pkg/PackageStateInternal;->getInstallSource\(\)"
-            r"Lcom/android/server/pm/InstallSource;\s+move-result-object v1\s+(?:\.line \d+\s+)?)"
-            r"(return-object v1)"
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate getInstallSource return anchor")
-        hook = (
-            "if-eqz v1, :cond_pif_keep_src\n\n"
-            "    invoke-static {p0, p2, p1, v1}, Lcom/android/server/pif/HmaSystemService;->spoofInstallSource"
-            "(Ljava/lang/Object;ILjava/lang/String;Lcom/android/server/pm/InstallSource;)Lcom/android/server/pm/InstallSource;\n\n"
-            "    move-result-object v1\n\n"
-            "    :cond_pif_keep_src\n    "
-        )
-        return block[:m.start(2)] + hook + block[m.start(2):]
-
-    def hook_service_filter(block):
-        pattern = re.compile(
-            r"(invoke-interface/range \{v0 \.\. v5\}, Lcom/android/server/pm/AppsFilterSnapshot;->shouldFilterApplication"
-            r"\(Lcom/android/server/pm/snapshot/PackageDataSnapshot;ILjava/lang/Object;Lcom/android/server/pm/pkg/PackageStateInternal;I\)Z\s+"
-            r"move-result v0\s+"
-            r"if-nez v0, :cond_[A-Za-z0-9_]+\s+(?:\.line \d+\s+)?)"
-            r"(goto(?:/16|/32)? :[A-Za-z0-9_]+)"
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate applyPostServiceResolutionFilter anchor")
-        hook = (
-            "iget-object v0, v9, Landroid/content/pm/ResolveInfo;->serviceInfo:Landroid/content/pm/ServiceInfo;\n\n"
-            "    iget-object v0, v0, Landroid/content/pm/ServiceInfo;->packageName:Ljava/lang/String;\n\n"
-            "    invoke-static {v1, v2, v0}, Lcom/android/server/pif/HmaSystemService;->shouldHidePackage"
-            "(Ljava/lang/Object;ILjava/lang/String;)Z\n\n"
-            "    move-result v0\n\n"
-            "    if-eqz v0, :cond_pif_srv_keep\n\n"
-            "    invoke-interface {v6, v8}, Ljava/util/List;->remove(I)Ljava/lang/Object;\n\n"
-            "    :cond_pif_srv_keep\n    "
-        )
-        return block[:m.start(2)] + hook + block[m.start(2):]
-
-    def hook_activity_filter(block):
-        pattern = re.compile(
-            r"(invoke-virtual \{v1, v2, v9\}, Lcom/android/server/pm/ComputerEngine;->getPackageStateInternal"
-            r"\(Ljava/lang/String;I\)Lcom/android/server/pm/pkg/PackageStateInternal;\s+"
-            r"move-result-object v4\s+"
-            r"(?:\.(?:line|local)[^\n]*\n\s+)*)"
-            r"(if-nez p5, (:cond_[A-Za-z0-9_]+).*?"
-            r"invoke-interface/range \{v0 \.\. v5\}, Lcom/android/server/pm/AppsFilterSnapshot;->shouldFilterApplication"
-            r"\(Lcom/android/server/pm/snapshot/PackageDataSnapshot;ILjava/lang/Object;Lcom/android/server/pm/pkg/PackageStateInternal;I\)Z\s+"
-            r"move-result v0\s+"
-            r"if-nez v0, (:cond_[A-Za-z0-9_]+))",
-            re.DOTALL,
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate applyPostResolutionFilter anchor")
-        remove_lbl = m.group(4)
-        hook = (
-            "move/from16 v9, p5\n\n"
-            "    invoke-static {v1, v3, v2, v9}, Lcom/android/server/pif/HmaSystemService;->shouldHideResolution"
-            "(Ljava/lang/Object;ILjava/lang/String;Z)Z\n\n"
-            "    move-result v9\n\n"
-            "    if-eqz v9, :cond_pif_act_keep\n\n"
-            f"    goto {remove_lbl}\n\n"
-            "    :cond_pif_act_keep\n    "
-        )
-        return block[:m.start(2)] + hook + block[m.start(2):]
-
-    text = _patch_method(
-        text,
-        ".method public final shouldFilterApplication(Lcom/android/server/pm/pkg/PackageStateInternal;ILandroid/content/ComponentName;IIZZ)Z",
-        hook_should_filter,
-    )
-    text = _patch_method(
-        text,
-        ".method public final checkUidPermission(Ljava/lang/String;I)I",
-        hook_check_uid_perm,
-    )
-    text = _patch_method(
-        text,
-        ".method public getPackagesHoldingPermissions([Ljava/lang/String;JI)Landroid/content/pm/ParceledListSlice;",
-        hook_perms,
-    )
-    text = _patch_method(
-        text,
-        ".method private getInstallSource(Ljava/lang/String;II)Lcom/android/server/pm/InstallSource;",
-        hook_install_source,
-    )
-    text = _patch_method(
-        text,
-        ".method private applyPostServiceResolutionFilter(Ljava/util/List;Ljava/lang/String;II)Ljava/util/List;",
-        hook_service_filter,
-    )
-    text = _patch_method(
-        text,
-        ".method public final applyPostResolutionFilter(Ljava/util/List;Ljava/lang/String;ZIZILandroid/content/Intent;)Ljava/util/List;",
-        hook_activity_filter,
-    )
-
+    for spec in specs:
+        text = _wrap_method(text, *spec)
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"  [patched] {smali_path}")
+
+
+_HMA = "Lcom/android/server/pif/HmaSystemService;"
+_UID = """
+    invoke-static {}, Landroid/os/Binder;->getCallingUid()I
+    move-result v1
+"""
+
+
+def _filter_list(list_reg, item_cls, info_field, pkg_field, hide_call):
+    """Smali loop removing hidden entries. Uses v1 (uid), v3-v5."""
+    get_info = ""
+    if info_field:
+        get_info = f"""
+    iget-object v4, v4, {item_cls}->{info_field}
+    if-eqz v4, :pif_next
+"""
+    pkg_owner = info_field.split(":")[1] if info_field else item_cls
+    return f"""
+    invoke-interface {{{list_reg}}}, Ljava/util/List;->size()I
+    move-result v3
+
+    :pif_loop
+    add-int/lit8 v3, v3, -0x1
+    if-ltz v3, :pif_done
+    invoke-interface {{{list_reg}, v3}}, Ljava/util/List;->get(I)Ljava/lang/Object;
+    move-result-object v4
+    check-cast v4, {item_cls}
+{get_info}
+    iget-object v4, v4, {pkg_owner}->{pkg_field}:Ljava/lang/String;
+{hide_call}
+    move-result v5
+    if-eqz v5, :pif_next
+    invoke-interface {{{list_reg}, v3}}, Ljava/util/List;->remove(I)Ljava/lang/Object;
+
+    :pif_next
+    goto :pif_loop
+"""
+
+
+def patch_computer_engine_hma(smali_path):
+    hide = f"    invoke-static {{p0, v1, v4}}, {_HMA}->shouldHidePackage(Ljava/lang/Object;ILjava/lang/String;)Z"
+    list_t, str_t = "Ljava/util/List;", "Ljava/lang/String;"
+    state = "Lcom/android/server/pm/pkg/PackageStateInternal;"
+    src = "Lcom/android/server/pm/InstallSource;"
+    this = "Lcom/android/server/pm/ComputerEngine;"
+
+    should_filter = f"""
+    {{orig}}
+    move-result v0
+    if-nez v0, :pif_ret
+    if-eqz p1, :pif_ret
+
+    move v1, p2
+    invoke-static {{v1}}, Landroid/os/Process;->isIsolated(I)Z
+    move-result v0
+    if-eqz v0, :pif_uid
+    invoke-virtual {{p0, v1}}, {this}->getIsolatedOwner(I)I
+    move-result v1
+
+    :pif_uid
+    invoke-interface {{p1}}, Lcom/android/server/pm/pkg/PackageState;->getPackageName()Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {{p0, v2, v1}}, {this}->isCallerSameApp(Ljava/lang/String;I)Z
+    move-result v0
+    if-eqz v0, :pif_check
+    const/4 v0, 0x0
+    return v0
+
+    :pif_check
+    invoke-static {{p0, v1, v2}}, {_HMA}->shouldHidePackage(Ljava/lang/Object;ILjava/lang/String;)Z
+    move-result v0
+
+    :pif_ret
+    return v0
+"""
+    check_uid = f"""
+    invoke-static {{}}, Landroid/os/Binder;->getCallingUid()I
+    move-result v0
+    invoke-static {{p0, v0, p2}}, {_HMA}->shouldHideUid(Ljava/lang/Object;II)Z
+    move-result v0
+    if-eqz v0, :pif_orig
+    const/4 v0, -0x1
+    return v0
+
+    :pif_orig
+    {{orig}}
+    move-result v0
+    return v0
+"""
+    holding = f"""
+    {{orig}}
+    move-result-object v0
+{_UID}
+    invoke-virtual {{v0}}, Landroid/content/pm/ParceledListSlice;->getList()Ljava/util/List;
+    move-result-object v2
+""" + _filter_list("v2", "Landroid/content/pm/PackageInfo;", None, "packageName", hide) + """
+    :pif_done
+    return-object v0
+"""
+    install_source = f"""
+    {{orig}}
+    move-result-object v0
+    if-eqz v0, :pif_ret
+    invoke-static {{p0, p2, p1, v0}}, {_HMA}->spoofInstallSource(Ljava/lang/Object;ILjava/lang/String;{src}){src}
+    move-result-object v0
+
+    :pif_ret
+    return-object v0
+"""
+    # uid is p4 in both resolution filters; instant-app resolution is left alone
+    service = """
+    {orig}
+    move-result-object v0
+    if-nez p2, :pif_done
+    move v1, p4
+""" + _filter_list("v0", "Landroid/content/pm/ResolveInfo;", "serviceInfo:Landroid/content/pm/ServiceInfo;", "packageName", hide) + """
+    :pif_done
+    return-object v0
+"""
+    activity = """
+    {orig}
+    move-result-object v0
+    if-nez p2, :pif_done
+    move v1, p4
+""" + _filter_list(
+        "v0", "Landroid/content/pm/ResolveInfo;", "activityInfo:Landroid/content/pm/ActivityInfo;", "packageName",
+        f"    invoke-static {{p0, v1, v4, p5}}, {_HMA}->shouldHideResolution(Ljava/lang/Object;ILjava/lang/String;Z)Z",
+    ) + """
+    :pif_done
+    return-object v0
+"""
+    _wrap_file(smali_path, [
+        ("shouldFilterApplication", [state, "I", "Landroid/content/ComponentName;", "I", "I", "Z", "Z"], "Z", 3, should_filter),
+        ("checkUidPermission", [str_t, "I"], "I", 1, check_uid),
+        ("getPackagesHoldingPermissions", ["[Ljava/lang/String;", "J", "I"], "Landroid/content/pm/ParceledListSlice;", 6, holding),
+        ("getInstallSource", [str_t, "I", "I"], src, 1, install_source),
+        ("applyPostServiceResolutionFilter", [list_t, str_t, "I", "I"], list_t, 6, service),
+        ("applyPostResolutionFilter", [list_t, str_t, "Z", "I", "Z", "I", "Landroid/content/Intent;"], list_t, 6, activity),
+    ])
 
 
 def patch_permission_manager_service_hma(smali_path):
-    with open(smali_path, "r", encoding="utf-8") as f:
-        text = f.read()
+    body = f"""
+    if-eqz p2, :pif_orig
+    invoke-static {{}}, Landroid/os/Binder;->getCallingUid()I
+    move-result v0
+    const/4 v1, 0x0
+    invoke-static {{v1, v0, p1}}, {_HMA}->shouldHideUid(Ljava/lang/Object;II)Z
+    move-result v0
+    if-eqz v0, :pif_orig
+    const/4 v0, -0x1
+    return v0
 
-    if "Lcom/android/server/pif/HmaSystemService;->shouldHideUid" in text:
-        print(f"  [skip] already patched: {smali_path}")
-        return
-
-    def hook(block):
-        pattern = re.compile(
-            r"(const/4 v0, -0x1\s+if-nez p2, (:cond_[A-Za-z0-9_]+)\s+(?:\.line \d+\s+)?return v0\s+(?:\.line \d+\s+)?\2\b)"
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate checkUidPermission null check anchor")
-        inject = (
-            "\n\n    invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n"
-            "    move-result v1\n\n"
-            "    const/4 v2, 0x0\n\n"
-            "    invoke-static {v2, v1, p1}, Lcom/android/server/pif/HmaSystemService;->shouldHideUid"
-            "(Ljava/lang/Object;II)Z\n\n"
-            "    move-result v1\n\n"
-            "    if-eqz v1, :cond_pif_pms_uid_ok\n\n"
-            "    return v0\n\n"
-            "    :cond_pif_pms_uid_ok\n"
-        )
-        return block[:m.end()] + inject + block[m.end():]
-
-    text = _patch_method(text, ".method public checkUidPermission(ILjava/lang/String;I)I", hook)
-    with open(smali_path, "w", encoding="utf-8") as f:
-        f.write(text)
-    print(f"  [patched] {smali_path}")
+    :pif_orig
+    {{orig}}
+    move-result v0
+    return v0
+"""
+    _wrap_file(smali_path, [("checkUidPermission", ["I", "Ljava/lang/String;", "I"], "I", 2, body)])
 
 
 def patch_broadcast_helper_hma(smali_path):
@@ -735,108 +729,69 @@ def patch_broadcast_helper_hma(smali_path):
         print(f"  [skip] already patched: {smali_path}")
         return
 
-    def hook(block):
-        insert_pos = find_first_instruction_pos(block)
-        inject = (
-            "    move-object/from16 v0, p1\n\n"
-            "    move-object/from16 v1, p2\n\n"
-            "    move-object/from16 v2, p3\n\n"
-            "    invoke-static {v0, v1, v2}, Lcom/android/server/pif/HmaSystemService;->onPackageBroadcast"
-            "(Ljava/lang/String;Ljava/lang/String;Landroid/os/Bundle;)V\n\n"
-        )
-        return block[:insert_pos] + inject + block[insert_pos:]
-
-    sig = (
-        ".method private sendPackageBroadcastAndNotify("
+    proto = (
+        "sendPackageBroadcastAndNotify("
         "Ljava/lang/String;Ljava/lang/String;Landroid/os/Bundle;ILjava/lang/String;"
         "Landroid/content/IIntentReceiver;[I[ILandroid/util/SparseArray;Landroid/os/Bundle;)V"
     )
-    text = _patch_method(text, sig, hook)
+    m = re.search(r"^\.method [^\n]*?(?<![\w$])" + re.escape(proto), text, re.MULTILINE)
+    if not m:
+        raise RuntimeError("Could not locate sendPackageBroadcastAndNotify")
+
+    def hook(block):
+        pos = find_first_instruction_pos(block)
+        inject = (
+            "    invoke-static/range {p1 .. p3}, Lcom/android/server/pif/HmaSystemService;->onPackageBroadcast"
+            "(Ljava/lang/String;Ljava/lang/String;Landroid/os/Bundle;)V\n\n"
+        )
+        return block[:pos] + inject + block[pos:]
+
+    text = _patch_method(text, m.group(0), hook)
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"  [patched] {smali_path}")
 
 
 def patch_usage_stats_hma(smali_path):
-    with open(smali_path, "r", encoding="utf-8") as f:
-        text = f.read()
+    slice_t = "Landroid/content/pm/ParceledListSlice;"
+    events = "Landroid/app/usage/UsageEvents;"
+    str_t = "Ljava/lang/String;"
 
-    if "Lcom/android/server/pif/HmaSystemService;->filterUsage" in text:
-        print(f"  [skip] already patched: {smali_path}")
-        return
+    stats = f"""
+    {{orig}}
+    move-result-object v0
+    if-eqz v0, :pif_ret
+{_UID}
+    invoke-virtual {{v0}}, {slice_t}->getList()Ljava/util/List;
+    move-result-object v2
+    invoke-static {{v1, p6, v2}}, {_HMA}->filterUsageStats(ILjava/lang/String;Ljava/util/List;)Ljava/util/List;
+    move-result-object v2
+    new-instance v0, {slice_t}
+    invoke-direct {{v0, v2}}, {slice_t}-><init>(Ljava/util/List;)V
 
-    def hook_query_usage_stats(block):
-        pattern = re.compile(
-            r"(invoke-virtual/range \{v10 \.\. v17\}, Lcom/android/server/usage/UsageStatsService;->queryUsageStats"
-            r"\(IIJJZ\)Ljava/util/List;\s+move-result-object v0\s+(?:\.line \d+\s+)?(?:\.local[^\n]*\n\s+)?"
-            r"if-eqz v0, :cond_[A-Za-z0-9_]+\s+(?:\.line \d+\s+)?)"
-            r"(new-instance v2, Landroid/content/pm/ParceledListSlice;)"
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate BinderService.queryUsageStats slice anchor")
-        inject = (
-            "invoke-static {v3, v8, v0}, Lcom/android/server/pif/HmaSystemService;->filterUsageStats"
-            "(ILjava/lang/String;Ljava/util/List;)Ljava/util/List;\n\n"
-            "    move-result-object v0\n\n    "
-        )
-        return block[:m.start(2)] + inject + block[m.start(2):]
+    :pif_ret
+    return-object v0
+"""
 
-    def hook_query_events_helper(block):
-        pattern = re.compile(
-            r"(invoke-virtual/range \{v7 \.\. v15\}, Lcom/android/server/usage/UsageStatsService;->queryEventsWithQueryFilters"
-            r"\(IJJI\[ILandroid/util/ArraySet;\)Landroid/app/usage/UsageEvents;\s+move-result-object v7)"
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate BinderService.queryEventsHelper anchor")
-        inject = (
-            "\n\n    move-object/from16 v8, p6\n\n"
-            "    invoke-static {v2, v8, v7}, Lcom/android/server/pif/HmaSystemService;->filterUsageEvents"
-            "(ILjava/lang/String;Landroid/app/usage/UsageEvents;)Landroid/app/usage/UsageEvents;\n\n"
-            "    move-result-object v7"
-        )
-        return block[:m.end()] + inject + block[m.end():]
+    def filter_events(pkg_reg):
+        return f"""
+    {{orig}}
+    move-result-object v0
+    if-eqz v0, :pif_ret
+{_UID}
+    invoke-static {{v1, {pkg_reg}, v0}}, {_HMA}->filterUsageEvents(ILjava/lang/String;{events}){events}
+    move-result-object v0
 
-    def hook_query_events_pkg(block):
-        pattern = re.compile(
-            r"(invoke-virtual/range \{v0 \.\. v7\}, Lcom/android/server/usage/UsageStatsService;->queryEventsForPackage"
-            r"\(IJJLjava/lang/String;Z\)Landroid/app/usage/UsageEvents;\s+move-result-object v0)"
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate BinderService.queryEventsForPackage anchor")
-        inject = (
-            "\n\n    invoke-static {v8, v6, v0}, Lcom/android/server/pif/HmaSystemService;->filterUsageEvents"
-            "(ILjava/lang/String;Landroid/app/usage/UsageEvents;)Landroid/app/usage/UsageEvents;\n\n"
-            "    move-result-object v0"
-        )
-        return block[:m.end()] + inject + block[m.end():]
+    :pif_ret
+    return-object v0
+"""
 
-    def hook_query_events_pkg_user(block):
-        pattern = re.compile(
-            r"(invoke-static \{v10, v11\}, Landroid/os/Binder;->restoreCallingIdentity\(J\)V\s+(?:\.line \d+\s+)?)"
-            r"(return-object v0)"
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate BinderService.queryEventsForPackageForUser return anchor")
-        inject = (
-            "invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n"
-            "    move-result v2\n\n"
-            "    invoke-static {v2, v1, v0}, Lcom/android/server/pif/HmaSystemService;->filterUsageEvents"
-            "(ILjava/lang/String;Landroid/app/usage/UsageEvents;)Landroid/app/usage/UsageEvents;\n\n"
-            "    move-result-object v0\n\n    "
-        )
-        return block[:m.start(2)] + inject + block[m.start(2):]
-
-    text = _patch_method(text, ".method public queryUsageStats(IJJLjava/lang/String;I)Landroid/content/pm/ParceledListSlice;", hook_query_usage_stats)
-    text = _patch_method(text, ".method private queryEventsHelper(IJJLjava/lang/String;[ILandroid/util/ArraySet;)Landroid/app/usage/UsageEvents;", hook_query_events_helper)
-    text = _patch_method(text, ".method public queryEventsForPackage(JJLjava/lang/String;)Landroid/app/usage/UsageEvents;", hook_query_events_pkg)
-    text = _patch_method(text, ".method public queryEventsForPackageForUser(JJILjava/lang/String;Ljava/lang/String;)Landroid/app/usage/UsageEvents;", hook_query_events_pkg_user)
-    with open(smali_path, "w", encoding="utf-8") as f:
-        f.write(text)
-    print(f"  [patched] {smali_path}")
+    _wrap_file(smali_path, [
+        ("queryUsageStats", ["I", "J", "J", str_t, "I"], slice_t, 3, stats),
+        ("queryEventsHelper", ["I", "J", "J", str_t, "[I", "Landroid/util/ArraySet;"], events, 2, filter_events("p6")),
+        ("queryEventsForPackage", ["J", "J", str_t], events, 2, filter_events("p5")),
+        ("queryEventsForPackageForUser", ["J", "J", "I", str_t, str_t], events, 2, filter_events("p7")),
+    ])
 
 
 def patch_broadcast_process_queue_hma(smali_path):
@@ -898,113 +853,82 @@ def patch_broadcast_controller_hma(smali_path):
         print(f"  [skip] already patched: {smali_path}")
         return
 
-    anchor = "    invoke-virtual {v3, v0}, Lcom/android/server/am/BroadcastQueue;->enqueueBroadcastLocked(Lcom/android/server/am/BroadcastRecord;)V"
-    idx = text.find(anchor)
-    if idx < 0:
-        raise RuntimeError("Could not locate enqueueBroadcastLocked anchor in BroadcastController")
-    inject = "    invoke-static {v0}, Lcom/android/server/pif/HmaSystemService;->sanitizeBroadcast(Ljava/lang/Object;)V\n\n"
-    text = text[:idx] + inject + text[idx:]
+    # Register allocation and the queue class name differ between ROMs, so
+    # match any call that hands a BroadcastRecord to enqueueBroadcastLocked.
+    pattern = re.compile(
+        r"^[ \t]*invoke-(?:virtual|interface)(?:/range)? "
+        r"\{[^}\n]*?([vp]\d+)\}, "
+        r"Lcom/android/server/am/BroadcastQueue\w*;->enqueueBroadcastLocked"
+        r"\(Lcom/android/server/am/BroadcastRecord;\)V",
+        re.MULTILINE,
+    )
+
+    def inject(m):
+        reg = m.group(1)  # last register = the BroadcastRecord argument
+        return (
+            f"    invoke-static/range {{{reg} .. {reg}}}, "
+            "Lcom/android/server/pif/HmaSystemService;->sanitizeBroadcast(Ljava/lang/Object;)V\n\n"
+            + m.group(0)
+        )
+
+    text, count = pattern.subn(inject, text)
+    if not count:
+        candidates = "\n".join(
+            line.strip() for line in text.splitlines()
+            if "invoke-" in line and ("enqueue" in line or "BroadcastQueue" in line)
+        )
+        raise RuntimeError(
+            "Could not locate enqueueBroadcastLocked anchor in BroadcastController. "
+            "Candidate calls:\n" + (candidates or "(none)")
+        )
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
-    print(f"  [patched] {smali_path}")
+    print(f"  [patched] {smali_path} ({count} call site(s))")
 
 
 def patch_accessibility_manager_hma(smali_path):
-    with open(smali_path, "r", encoding="utf-8") as f:
-        text = f.read()
+    slice_t = "Landroid/content/pm/ParceledListSlice;"
 
-    if "Lcom/android/server/pif/HmaSystemService;->filterAccessibility" in text:
-        print(f"  [skip] already patched: {smali_path}")
-        return
+    def body(method, sig):
+        return f"""
+    {{orig}}
+    move-result-object v0
+    if-eqz v0, :pif_ret
+{_UID}
+    invoke-static {{v1, v0}}, {_HMA}->{method}{sig}
+    move-result-object v0
 
-    def hook_enabled(block):
-        pattern = re.compile(
-            r"(monitor-exit v0\s+(?:\.line \d+\s+)?)(return-object (v2|v6)\b)"
-        )
-        matches = list(pattern.finditer(block))
-        if not matches:
-            raise RuntimeError("Could not locate getEnabledAccessibilityServiceList return anchors")
-        tail_regs = []
-        for m in reversed(matches):
-            reg = m.group(3)
-            if reg not in tail_regs:
-                tail_regs.append(reg)
-            block = block[:m.start(2)] + f"goto/16 :cond_pif_a11y_{reg}" + block[m.end(2):]
-        # Place the Binder + HMA call outside the synchronized try/catchall range so v0 (mLock) is never clobbered
-        # or double-unlocked under :catchall_ec during ART verification.
-        tail = ["\n"]
-        for idx, reg in enumerate(tail_regs):
-            tail.append(f"    :cond_pif_a11y_{reg}\n")
-            tail.append(f"    move-object v0, {reg}\n\n")
-            if idx < len(tail_regs) - 1:
-                tail.append("    goto :cond_pif_a11y_filter\n\n")
-        tail.extend([
-            "    :cond_pif_a11y_filter\n",
-            "    invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n",
-            "    move-result v1\n\n",
-            "    invoke-static {v1, v0}, Lcom/android/server/pif/HmaSystemService;->filterAccessibilityServices"
-            "(ILjava/util/List;)Ljava/util/List;\n\n",
-            "    move-result-object v0\n\n",
-            "    return-object v0\n",
-        ])
-        if not block.endswith("\n"):
-            block += "\n"
-        return block + "".join(tail)
+    :pif_ret
+    return-object v0
+"""
 
-    def hook_installed(block):
-        pattern = re.compile(
-            r"(invoke-direct \{v4, v3\}, Landroid/content/pm/ParceledListSlice;-><init>\(Ljava/util/List;\)V\s+(?:\.line \d+\s+)?)"
-            r"(return-object v4)"
-        )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate getInstalledAccessibilityServiceList return anchor")
-        inject = (
-            "invoke-static {v1, v4}, Lcom/android/server/pif/HmaSystemService;->filterAccessibilitySlice"
-            "(ILandroid/content/pm/ParceledListSlice;)Landroid/content/pm/ParceledListSlice;\n\n"
-            "    move-result-object v4\n\n    "
-        )
-        return block[:m.start(2)] + inject + block[m.start(2):]
-
-    text = _patch_method(text, ".method public getEnabledAccessibilityServiceList(II)Ljava/util/List;", hook_enabled)
-    text = _patch_method(text, ".method public getInstalledAccessibilityServiceList(I)Landroid/content/pm/ParceledListSlice;", hook_installed)
-    with open(smali_path, "w", encoding="utf-8") as f:
-        f.write(text)
-    print(f"  [patched] {smali_path}")
+    _wrap_file(smali_path, [
+        ("getEnabledAccessibilityServiceList", ["I", "I"], "Ljava/util/List;", 2,
+         body("filterAccessibilityServices", "(ILjava/util/List;)Ljava/util/List;")),
+        ("getInstalledAccessibilityServiceList", ["I"], slice_t, 2,
+         body("filterAccessibilitySlice", f"(I{slice_t}){slice_t}")),
+    ])
 
 
 def patch_activity_starter_hma(smali_path):
-    with open(smali_path, "r", encoding="utf-8") as f:
-        text = f.read()
+    req = "Lcom/android/server/wm/ActivityStarter$Request;"
+    body = f"""
+    iget v0, p1, {req}->callingUid:I
+    iget-object v1, p1, {req}->callingPackage:Ljava/lang/String;
+    const/4 v2, 0x0
+    iget-object v3, p1, {req}->intent:Landroid/content/Intent;
+    invoke-static {{v0, v1, v2, v3}}, {_HMA}->shouldHideActivityLaunch(ILjava/lang/String;Landroid/content/ComponentName;Landroid/content/Intent;)Z
+    move-result v0
+    if-eqz v0, :pif_orig
+    const/16 v0, -0x5b
+    return v0
 
-    if "Lcom/android/server/pif/HmaSystemService;->shouldHideActivityLaunch" in text:
-        print(f"  [skip] already patched: {smali_path}")
-        return
-
-    def hook(block):
-        pattern = re.compile(r"(move-object/from16 v9, p1\s+)")
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError("Could not locate request reg v9 in ActivityStarter.executeRequest")
-        inject = (
-            "\n    iget v0, v9, Lcom/android/server/wm/ActivityStarter$Request;->callingUid:I\n\n"
-            "    iget-object v2, v9, Lcom/android/server/wm/ActivityStarter$Request;->callingPackage:Ljava/lang/String;\n\n"
-            "    iget-object v3, v9, Lcom/android/server/wm/ActivityStarter$Request;->intent:Landroid/content/Intent;\n\n"
-            "    const/4 v4, 0x0\n\n"
-            "    invoke-static {v0, v2, v4, v3}, Lcom/android/server/pif/HmaSystemService;->shouldHideActivityLaunch"
-            "(ILjava/lang/String;Landroid/content/ComponentName;Landroid/content/Intent;)Z\n\n"
-            "    move-result v0\n\n"
-            "    if-eqz v0, :cond_pif_launch_ok\n\n"
-            "    const/16 v0, -0x5b\n\n"
-            "    return v0\n\n"
-            "    :cond_pif_launch_ok\n"
-        )
-        return block[:m.end()] + inject + block[m.end():]
-
-    text = _patch_method(text, ".method private executeRequest(Lcom/android/server/wm/ActivityStarter$Request;)I", hook)
-    with open(smali_path, "w", encoding="utf-8") as f:
-        f.write(text)
-    print(f"  [patched] {smali_path}")
+    :pif_orig
+    {{orig}}
+    move-result v0
+    return v0
+"""
+    _wrap_file(smali_path, [("executeRequest", [req], "I", 4, body)])
 
 
 def rebuild_jar(input_jar, output_jar, replaced_dex_map, added_dex_map):
@@ -1038,9 +962,40 @@ def rebuild_jar(input_jar, output_jar, replaced_dex_map, added_dex_map):
     print(f"[ok] wrote {output_jar} ({os.path.getsize(output_jar)} bytes)")
 
 
+def assemble_dex(smali_cp, api, smali_dir, out_dex, keep_classes, overflow_dir):
+    """Assemble smali_dir. If the hooks push the DEX past the 64K reference
+    limit, move unpatched classes to overflow_dir and try again."""
+    keep = {c[1:-1] for c in keep_classes}
+    movable = None
+    while True:
+        try:
+            run_tool(smali_cp, "com.android.tools.smali.smali.Main", ["a", "-a", api, "-o", out_dex, smali_dir])
+            return
+        except RuntimeError as e:
+            if not re.search(r"out of range|65536|IndexOverflow", str(e)):
+                raise
+            if movable is None:
+                movable = []
+                for root, _, files in os.walk(smali_dir):
+                    for name in files:
+                        rel = os.path.relpath(os.path.join(root, name), smali_dir)
+                        outer = rel[: -len(".smali")].replace(os.sep, "/").split("$")[0]
+                        if not any(outer == k.split("$")[0] for k in keep):
+                            movable.append(rel)
+                # android/widget first: large, self-contained classes
+                movable.sort(key=lambda r: (not r.startswith("android" + os.sep + "widget"), r))
+            if not movable:
+                raise
+            batch, movable = movable[:100], movable[100:]
+            print(f"  [split] DEX reference limit hit, moving {len(batch)} classes to an extra DEX")
+            for rel in batch:
+                dst = os.path.join(overflow_dir, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.move(os.path.join(smali_dir, rel), dst)
+
+
 def patch_jar_set(smali_cp, api, jar_in, class_patchers, extra_dex, jar_out):
     baksmali_cls = "com.android.tools.smali.baksmali.Main"
-    smali_cls = "com.android.tools.smali.smali.Main"
 
     cls_to_dex, next_dex = find_dex_map(jar_in, list(class_patchers.keys()))
     dex_to_targets = {}
@@ -1054,6 +1009,7 @@ def patch_jar_set(smali_cp, api, jar_in, class_patchers, extra_dex, jar_out):
             for dex_name in dex_to_targets:
                 z.extract(dex_name, work)
 
+        overflow_dir = os.path.join(work, "overflow")
         for dex_name, items in dex_to_targets.items():
             smali_dir = os.path.join(work, dex_name.replace(".", "_"))
             run_tool(smali_cp, baksmali_cls, ["d", "-l", "-a", api, "-o", smali_dir, os.path.join(work, dex_name)])
@@ -1061,10 +1017,16 @@ def patch_jar_set(smali_cp, api, jar_in, class_patchers, extra_dex, jar_out):
                 rel_smali = cls_desc[1:-1].replace("/", os.sep) + ".smali"
                 patch_fn(os.path.join(smali_dir, rel_smali))
             out_dex = os.path.join(work, "patched_" + dex_name)
-            run_tool(smali_cp, smali_cls, ["a", "-a", api, "-o", out_dex, smali_dir])
+            assemble_dex(smali_cp, api, smali_dir, out_dex, list(class_patchers), overflow_dir)
             replaced_map[dex_name] = out_dex
 
-        rebuild_jar(jar_in, jar_out, replaced_map, {next_dex: extra_dex})
+        added = {next_dex: extra_dex}
+        if os.path.isdir(overflow_dir):
+            overflow_name = f"classes{int(next_dex[7:-4]) + 1}.dex"
+            overflow_dex = os.path.join(work, overflow_name)
+            run_tool(smali_cp, "com.android.tools.smali.smali.Main", ["a", "-a", api, "-o", overflow_dex, overflow_dir])
+            added[overflow_name] = overflow_dex
+        rebuild_jar(jar_in, jar_out, replaced_map, added)
 
 
 def main():
